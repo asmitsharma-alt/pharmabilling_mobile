@@ -1,19 +1,25 @@
 import 'package:sqflite/sqflite.dart' hide Batch;
 import 'package:path/path.dart';
 import '../models/medicine.dart';
+import '../models/medicine_scan_profile.dart';
 import '../models/invoice.dart';
 import '../models/settings.dart';
 
 class DatabaseHelper {
   static final DatabaseHelper instance = DatabaseHelper._init();
   static Database? _database;
+  static Future<Database>? _opening;
 
   DatabaseHelper._init();
 
   Future<Database> get database async {
     if (_database != null) return _database!;
-    _database = await _initDB('pharmacy.db');
-    return _database!;
+    final opening = _opening ??= _initDB('pharmacy.db');
+    try {
+      return _database = await opening;
+    } finally {
+      if (identical(_opening, opening)) _opening = null;
+    }
   }
 
   Future<String> getDbPath() async {
@@ -22,6 +28,7 @@ class DatabaseHelper {
   }
 
   Future<void> closeDb() async {
+    if (_opening != null) await _opening;
     if (_database != null) {
       await _database!.close();
       _database = null;
@@ -34,21 +41,49 @@ class DatabaseHelper {
 
     return await openDatabase(
       path,
-      version: 2,
+      version: 4,
+      onConfigure: (db) => db.execute('PRAGMA foreign_keys = ON'),
       onCreate: _createDB,
-      onOpen: (db) async {
-        try {
-          await db.execute("ALTER TABLE settings ADD COLUMN printer_mac TEXT DEFAULT ''");
-        } catch (_) {}
-        try {
-          await db.execute("ALTER TABLE settings ADD COLUMN printer_name TEXT DEFAULT ''");
-        } catch (_) {}
-        try {
-          await db.execute("ALTER TABLE settings ADD COLUMN checkout_print_mode TEXT DEFAULT 'thermal_auto'");
-        } catch (_) {}
+      onUpgrade: (db, oldVersion, newVersion) async {
+        if (oldVersion < 3) {
+          final settingsColumns = (await db.rawQuery(
+            'PRAGMA table_info(settings)',
+          )).map((row) => row['name']).toSet();
+          for (final column in {
+            'printer_mac': "TEXT DEFAULT ''",
+            'printer_name': "TEXT DEFAULT ''",
+            'checkout_print_mode': "TEXT DEFAULT 'thermal_auto'",
+          }.entries) {
+            if (!settingsColumns.contains(column.key)) {
+              await db.execute(
+                'ALTER TABLE settings ADD COLUMN ${column.key} ${column.value}',
+              );
+            }
+          }
+          await db.execute(
+            "ALTER TABLE invoice_items ADD COLUMN category TEXT DEFAULT 'OTC'",
+          );
+          await db.execute(
+            'ALTER TABLE invoice_items ADD COLUMN batch_id INTEGER',
+          );
+          await db.execute(
+            '''UPDATE invoice_items SET category = COALESCE(
+          (SELECT category FROM medicines WHERE medicines.id = invoice_items.medicine_id), 'OTC')''',
+          );
+        }
+        await _createScanProfiles(db);
       },
     );
   }
+
+  Future<void> _createScanProfiles(Database db) => db.execute('''
+    CREATE TABLE IF NOT EXISTS medicine_scan_profiles (
+      medicine_id INTEGER PRIMARY KEY REFERENCES medicines(id) ON DELETE CASCADE,
+      barcode TEXT,
+      barcode_key TEXT UNIQUE,
+      package_text TEXT
+    )
+  ''');
 
   Future _createDB(Database db, int version) async {
     await db.execute('''
@@ -128,6 +163,8 @@ class DatabaseHelper {
         medicine_id INTEGER NOT NULL,
         medicine_name TEXT NOT NULL,
         generic_name TEXT,
+        category TEXT DEFAULT 'OTC',
+        batch_id INTEGER,
         batch_no TEXT NOT NULL,
         expiry_date TEXT NOT NULL,
         hsn_code TEXT NOT NULL,
@@ -146,6 +183,8 @@ class DatabaseHelper {
       )
     ''');
 
+    await _createScanProfiles(db);
+
     // Insert Default Settings
     await db.insert('settings', PharmacySettings().toMap());
   }
@@ -162,7 +201,11 @@ class DatabaseHelper {
 
   Future<void> updateSettings(PharmacySettings settings) async {
     final db = await instance.database;
-    await db.update('settings', settings.toMap(), where: 'id = ?', whereArgs: [1]);
+    await db.insert(
+      'settings',
+      settings.toMap(),
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
   }
 
   // Medicines & Inventory
@@ -179,8 +222,9 @@ class DatabaseHelper {
     List<dynamic> args = [];
 
     if (query != null && query.trim().isNotEmpty) {
-      sql += ' AND (LOWER(m.name) LIKE ? OR LOWER(m.generic_name) LIKE ?)';
-      args.addAll(['%${query.toLowerCase()}%', '%${query.toLowerCase()}%']);
+      sql +=
+          ' AND (LOWER(m.name) LIKE ? OR LOWER(m.generic_name) LIKE ? OR LOWER(m.rack) LIKE ?)';
+      args.addAll(List.filled(3, '%${query.trim().toLowerCase()}%'));
     }
 
     if (category != null && category != 'ALL') {
@@ -194,14 +238,13 @@ class DatabaseHelper {
     return result.map((json) => Medicine.fromMap(json)).toList();
   }
 
-    Future<int> addMedicine(Medicine med) async {
+  Future<int> addMedicine(Medicine med) async {
     final db = await instance.database;
     return await db.insert('medicines', med.toMap());
   }
 
   Future<int> deleteMedicine(int id) async {
     final db = await instance.database;
-    await db.delete('batches', where: 'medicine_id = ?', whereArgs: [id]);
     return await db.delete('medicines', where: 'id = ?', whereArgs: [id]);
   }
 
@@ -219,11 +262,13 @@ class DatabaseHelper {
   }
 
   Future<int> addBatch(Batch batch) async {
+    batch.validate();
     final db = await instance.database;
     return await db.insert('batches', batch.toMap());
   }
 
   Future<int> updateBatch(Batch batch) async {
+    batch.validate();
     final db = await instance.database;
     return await db.update(
       'batches',
@@ -238,35 +283,167 @@ class DatabaseHelper {
     return await db.delete('batches', where: 'id = ?', whereArgs: [id]);
   }
 
+  Future<MedicineScanProfile> getMedicineScanProfile(int medicineId) async {
+    final db = await database;
+    final rows = await db.query(
+      'medicine_scan_profiles',
+      where: 'medicine_id = ?',
+      whereArgs: [medicineId],
+    );
+    if (rows.isEmpty) return const MedicineScanProfile();
+    return MedicineScanProfile(
+      barcode: rows.single['barcode'] as String?,
+      packageText: rows.single['package_text'] as String?,
+    );
+  }
+
+  Future<void> saveMedicineScanProfile(
+    int medicineId,
+    MedicineScanProfile profile,
+  ) async {
+    final rawCode = profile.barcode?.trim() ?? '';
+    final label = profile.packageText?.trim() ?? '';
+    final key = medicineBarcodeKey(rawCode);
+    if (rawCode.isNotEmpty && key == null) {
+      throw const FormatException(
+        'This barcode is too long or has an unsupported format.',
+      );
+    }
+    final normalized = normalizePackageText(label);
+    if (label.isNotEmpty &&
+        (label.length > 120 ||
+            normalized.length < 3 ||
+            !RegExp('[a-z]').hasMatch(normalized))) {
+      throw const FormatException(
+        'Enter the printed brand and strength, up to 120 characters.',
+      );
+    }
+    final db = await database;
+    await db.transaction((txn) async {
+      if (key != null) {
+        final existing = await txn.query(
+          'medicine_scan_profiles',
+          columns: ['medicine_id'],
+          where: 'barcode_key = ? AND medicine_id <> ?',
+          whereArgs: [key, medicineId],
+        );
+        if (existing.isNotEmpty) {
+          throw const FormatException(
+            'This barcode is already linked to another medicine.',
+          );
+        }
+      }
+      const table = 'medicine_scan_profiles';
+      if (key == null && label.isEmpty) {
+        await txn.delete(
+          table,
+          where: 'medicine_id = ?',
+          whereArgs: [medicineId],
+        );
+        return;
+      }
+      await txn.insert(table, {
+        'medicine_id': medicineId,
+        'barcode': rawCode.isEmpty ? null : rawCode,
+        'barcode_key': key,
+        'package_text': label.isEmpty ? null : label,
+      }, conflictAlgorithm: ConflictAlgorithm.replace);
+    });
+  }
+
+  Future<List<MedicineScanCandidate>> getMedicineScanCatalog() async {
+    final db = await database;
+    final rows = await db.rawQuery('''
+      SELECT m.id, m.name, m.generic_name, s.package_text
+      FROM medicines m LEFT JOIN medicine_scan_profiles s ON s.medicine_id = m.id
+      ORDER BY m.name COLLATE NOCASE, m.id
+    ''');
+    return [for (final row in rows) _scanCandidate(row)];
+  }
+
+  Future<MedicineScanCandidate?> findMedicineByBarcode(String barcode) async {
+    final key = medicineBarcodeKey(barcode);
+    if (key == null) return null;
+    final db = await database;
+    final rows = await db.rawQuery(
+      '''
+      SELECT m.id, m.name, m.generic_name, s.package_text
+      FROM medicine_scan_profiles s JOIN medicines m ON m.id = s.medicine_id
+      WHERE s.barcode_key = ?
+    ''',
+      [key],
+    );
+    return rows.isEmpty ? null : _scanCandidate(rows.single);
+  }
+
+  MedicineScanCandidate _scanCandidate(Map<String, Object?> row) =>
+      MedicineScanCandidate(
+        id: row['id'] as int,
+        name: row['name'] as String,
+        genericName: row['generic_name'] as String? ?? '',
+        packageText: row['package_text'] as String?,
+      );
+
   // POS Search (FEFO sorted)
-  Future<List<Map<String, dynamic>>> searchPosInventory(String query) async {
+  Future<List<Map<String, dynamic>>> searchPosInventory(
+    String query, {
+    int? medicineId,
+  }) async {
     final db = await instance.database;
     final cleanQ = '%${query.toLowerCase().trim()}%';
 
-    final sql = '''
+    final filter = medicineId != null
+        ? 'm.id = ?'
+        : '(LOWER(m.name) LIKE ? OR LOWER(m.generic_name) LIKE ? OR LOWER(b.batch_no) LIKE ? OR LOWER(m.rack) LIKE ?)';
+    final sql =
+        '''
       SELECT m.id as medicine_id, m.name, m.generic_name, m.manufacturer, m.hsn_code,
              m.rack, m.category, m.default_gst_rate, m.unit, m.pack_size,
              b.id as batch_id, b.batch_no, b.expiry_date, b.mrp, b.sale_rate, b.stock_qty
       FROM medicines m
       JOIN batches b ON m.id = b.medicine_id
       WHERE b.stock_qty > 0 
-        AND (LOWER(m.name) LIKE ? OR LOWER(m.generic_name) LIKE ? OR LOWER(b.batch_no) LIKE ?)
-      ORDER BY m.name ASC, b.expiry_date ASC
+        AND b.expiry_date >= ?
+        AND $filter
+      ORDER BY m.name ASC, b.expiry_date ASC, b.id ASC
     ''';
 
-    return await db.rawQuery(sql, [cleanQ, cleanQ, cleanQ]);
+    final now = DateTime.now();
+    final month = '${now.year}-${now.month.toString().padLeft(2, '0')}';
+    return db.rawQuery(sql, [
+      month,
+      if (medicineId != null)
+        medicineId
+      else ...[
+        cleanQ,
+        cleanQ,
+        cleanQ,
+        cleanQ,
+      ],
+    ]);
   }
 
   // Create Invoice & Deduct Stock
-  Future<Invoice> createInvoice(Invoice invoice, List<InvoiceItem> items) async {
+  Future<Invoice> createInvoice(
+    Invoice invoice,
+    List<InvoiceItem> items,
+  ) async {
+    if (items.isEmpty) throw ArgumentError('Cannot save an empty invoice.');
+    if (!invoice.discountAmount.isFinite ||
+        invoice.discountAmount < 0 ||
+        !invoice.netTotal.isFinite ||
+        invoice.netTotal < 0) {
+      throw ArgumentError('Invalid invoice totals or discount.');
+    }
     final db = await instance.database;
 
     return await db.transaction((txn) async {
       // 1. Generate Invoice Number: INV-YYYYMMDD-XXXX
       final now = DateTime.now();
-      final dateStr = "${now.year}${now.month.toString().padLeft(2, '0')}${now.day.toString().padLeft(2, '0')}";
+      final dateStr =
+          "${now.year}${now.month.toString().padLeft(2, '0')}${now.day.toString().padLeft(2, '0')}";
       final countResult = await txn.rawQuery(
-        "SELECT COUNT(*) as count FROM invoices WHERE invoice_no LIKE ?",
+        "SELECT COALESCE(MAX(CAST(SUBSTR(invoice_no, 14) AS INTEGER)), 0) as count FROM invoices WHERE invoice_no LIKE ?",
         ['INV-$dateStr-%'],
       );
       final count = (countResult.first['count'] as int) + 1;
@@ -279,15 +456,37 @@ class DatabaseHelper {
 
       // 3. Insert Items & Decrement Batch Inventory
       for (var item in items) {
-        await txn.insert('invoice_items', item.toMap(invoiceId));
-
-        if (item.batchId != null) {
-          await txn.rawUpdate('''
-            UPDATE batches 
-            SET stock_qty = MAX(0, stock_qty - ?)
-            WHERE id = ?
-          ''', [item.quantity, item.batchId]);
+        if (item.batchId == null ||
+            !item.quantity.isFinite ||
+            item.quantity <= 0 ||
+            item.quantity != item.quantity.roundToDouble()) {
+          throw ArgumentError(
+            'Select a batch and a positive whole stock quantity.',
+          );
         }
+        final month = '${now.year}-${now.month.toString().padLeft(2, '0')}';
+        final updated = await txn.rawUpdate(
+          '''
+            UPDATE batches 
+            SET stock_qty = stock_qty - ?
+            WHERE id = ? AND medicine_id = ? AND batch_no = ?
+              AND stock_qty >= ? AND expiry_date >= ?
+          ''',
+          [
+            item.quantity.toInt(),
+            item.batchId,
+            item.medicineId,
+            item.batchNo,
+            item.quantity,
+            month,
+          ],
+        );
+        if (updated != 1) {
+          throw StateError(
+            '${item.medicineName}: batch expired, removed, or insufficient stock. Refresh the cart.',
+          );
+        }
+        await txn.insert('invoice_items', item.toMap(invoiceId));
       }
 
       // Return full completed invoice
@@ -315,20 +514,32 @@ class DatabaseHelper {
   // Invoice History
   Future<List<Invoice>> getInvoices({int limit = 50}) async {
     final db = await instance.database;
-    final results = await db.query(
-      'invoices',
-      orderBy: 'id DESC',
-      limit: limit,
-    );
+    return db.transaction((txn) async {
+      final invoices = await txn.query(
+        'invoices',
+        orderBy: 'id DESC',
+        limit: limit,
+      );
+      if (invoices.isEmpty) return <Invoice>[];
 
-    List<Invoice> list = [];
-    for (var row in results) {
-      final invId = row['id'] as int;
-      final itemRows = await db.query('invoice_items', where: 'invoice_id = ?', whereArgs: [invId]);
-      final items = itemRows.map((it) => InvoiceItem.fromMap(it)).toList();
-      list.add(Invoice.fromMap(row, items));
-    }
-    return list;
+      final rows = await txn.rawQuery(
+        '''
+        SELECT * FROM invoice_items
+        WHERE invoice_id IN (SELECT id FROM invoices ORDER BY id DESC LIMIT ?)
+        ORDER BY id ASC
+      ''',
+        [limit],
+      );
+      final itemsByInvoice = <int, List<InvoiceItem>>{};
+      for (final row in rows) {
+        final invoiceId = row['invoice_id'] as int;
+        (itemsByInvoice[invoiceId] ??= []).add(InvoiceItem.fromMap(row));
+      }
+      return [
+        for (final invoice in invoices)
+          Invoice.fromMap(invoice, itemsByInvoice[invoice['id']] ?? const []),
+      ];
+    });
   }
 
   // Statutory Registers
@@ -337,11 +548,10 @@ class DatabaseHelper {
     return await db.rawQuery('''
       SELECT i.invoice_no, i.invoice_date, i.customer_name, i.customer_phone,
              i.doctor_name, i.doctor_reg_no,
-             it.medicine_name, it.batch_no, it.expiry_date, it.quantity, it.unit, m.category
+             it.medicine_name, it.batch_no, it.expiry_date, it.quantity, it.unit, it.category
       FROM invoice_items it
       JOIN invoices i ON it.invoice_id = i.id
-      JOIN medicines m ON it.medicine_id = m.id
-      WHERE m.category IN ('Schedule H', 'Schedule H1', 'Schedule X')
+      WHERE it.category IN ('Schedule H', 'Schedule H1', 'Schedule X')
       ORDER BY i.id DESC LIMIT 200
     ''');
   }
@@ -366,7 +576,8 @@ class DatabaseHelper {
     final now = DateTime.now();
     final nowStr = "${now.year}-${now.month.toString().padLeft(2, '0')}";
     final in90Days = now.add(const Duration(days: 90));
-    final in90Str = "${in90Days.year}-${in90Days.month.toString().padLeft(2, '0')}";
+    final in90Str =
+        "${in90Days.year}-${in90Days.month.toString().padLeft(2, '0')}";
 
     final sql = '''
       SELECT b.*, m.name as medicine_name, m.generic_name, m.rack, m.category
@@ -377,13 +588,14 @@ class DatabaseHelper {
     ''';
     final rows = await db.rawQuery(sql);
 
-    final expired = rows.where((r) => (r['expiry_date'] as String).compareTo(nowStr) <= 0).toList();
+    final expired = rows
+        .where((r) => (r['expiry_date'] as String).compareTo(nowStr) < 0)
+        .toList();
     final nearExpiry = rows.where((r) {
       final exp = r['expiry_date'] as String;
-      return exp.compareTo(nowStr) > 0 && exp.compareTo(in90Str) <= 0;
+      return exp.compareTo(nowStr) >= 0 && exp.compareTo(in90Str) <= 0;
     }).toList();
 
     return {'expired': expired, 'near_expiry': nearExpiry};
   }
 }
-

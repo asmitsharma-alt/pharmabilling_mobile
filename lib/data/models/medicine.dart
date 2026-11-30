@@ -91,6 +91,25 @@ class Batch {
     this.unit,
   });
 
+  void validate() {
+    if (batchNo.trim().isEmpty ||
+        !RegExp(r'^\d{4}-(0[1-9]|1[0-2])$').hasMatch(expiryDate)) {
+      throw ArgumentError('Enter a batch number and expiry in YYYY-MM format.');
+    }
+    if (!mrp.isFinite ||
+        !saleRate.isFinite ||
+        !purchaseRate.isFinite ||
+        mrp <= 0 ||
+        saleRate < 0 ||
+        purchaseRate < 0 ||
+        saleRate > mrp ||
+        stockQty < 0) {
+      throw ArgumentError(
+        'Enter valid non-negative stock and prices; sale rate cannot exceed MRP.',
+      );
+    }
+  }
+
   Map<String, dynamic> toMap() {
     return {
       if (id != null) 'id': id,

@@ -49,8 +49,12 @@ dependencies:
   permission_handler: ^11.3.1
   qr: ^3.0.2
   image: ^4.1.2
+  camera: ^0.12.2
+  google_mlkit_barcode_scanning: ^1.0.3
+  google_mlkit_text_recognition: ^1.0.3
 
 dev_dependencies:
+  sqflite_common_ffi: ^2.4.3
   flutter_test:
     sdk: flutter
 

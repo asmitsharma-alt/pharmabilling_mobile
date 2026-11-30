@@ -15,21 +15,35 @@ class HomeScreen extends StatefulWidget {
 
 class _HomeScreenState extends State<HomeScreen> {
   int _currentIndex = 0;
+  final Set<int> _visitedTabs = {0};
 
-  final List<Widget> _screens = const [
-    BillingScreen(),
-    InventoryScreen(),
-    InvoicesScreen(),
-    ReportsScreen(),
-    SettingsScreen(),
-  ];
+  int _databaseGeneration = 0;
+  Widget _buildTab(int index) => switch (index) {
+    0 => BillingScreen(
+      key: ValueKey('billing-$_databaseGeneration'),
+      active: _currentIndex == 0,
+    ),
+    1 => InventoryScreen(active: _currentIndex == 1),
+    2 => InvoicesScreen(active: _currentIndex == 2),
+    3 => ReportsScreen(active: _currentIndex == 3),
+    4 => SettingsScreen(
+      onDatabaseRestored: () => setState(() => _databaseGeneration++),
+    ),
+    _ => throw RangeError.index(index, _visitedTabs),
+  };
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       body: IndexedStack(
         index: _currentIndex,
-        children: _screens,
+        children: List.generate(5, (index) {
+          if (!_visitedTabs.contains(index)) return const SizedBox.shrink();
+          return TickerMode(
+            enabled: index == _currentIndex,
+            child: _buildTab(index),
+          );
+        }),
       ),
       bottomNavigationBar: Container(
         decoration: BoxDecoration(
@@ -45,7 +59,13 @@ class _HomeScreenState extends State<HomeScreen> {
         ),
         child: BottomNavigationBar(
           currentIndex: _currentIndex,
-          onTap: (i) => setState(() => _currentIndex = i),
+          onTap: (i) {
+            if (_currentIndex == i) return;
+            setState(() {
+              _visitedTabs.add(i);
+              _currentIndex = i;
+            });
+          },
           type: BottomNavigationBarType.fixed,
           backgroundColor: Colors.white,
           selectedItemColor: AppColors.primary,

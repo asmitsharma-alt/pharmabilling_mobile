@@ -1,16 +1,12 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'core/theme/app_theme.dart';
 import 'presentation/home/home_screen.dart';
 
-void main() async {
+void main() {
   WidgetsFlutterBinding.ensureInitialized();
-
-  // Set preferred orientation to portrait for phones and allow landscape for tablets
-  await SystemChrome.setPreferredOrientations([
-    DeviceOrientation.portraitUp,
-    DeviceOrientation.portraitDown,
-  ]);
 
   // System UI Overlay styling (Apple-style clean status bar)
   SystemChrome.setSystemUIOverlayStyle(
@@ -23,6 +19,12 @@ void main() async {
   );
 
   runApp(const PharmaBillingApp());
+  unawaited(
+    SystemChrome.setPreferredOrientations([
+      DeviceOrientation.portraitUp,
+      DeviceOrientation.portraitDown,
+    ]),
+  );
 }
 
 class PharmaBillingApp extends StatelessWidget {
@@ -52,5 +54,3 @@ class PharmaBillingApp extends StatelessWidget {
     );
   }
 }
-
-

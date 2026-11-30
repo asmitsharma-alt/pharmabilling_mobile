@@ -55,7 +55,10 @@ class Invoice {
     };
   }
 
-  factory Invoice.fromMap(Map<String, dynamic> map, [List<InvoiceItem> items = const []]) {
+  factory Invoice.fromMap(
+    Map<String, dynamic> map, [
+    List<InvoiceItem> items = const [],
+  ]) {
     return Invoice(
       id: map['id'],
       invoiceNo: map['invoice_no'] ?? '',
@@ -131,6 +134,8 @@ class InvoiceItem {
       'medicine_id': medicineId,
       'medicine_name': medicineName,
       'generic_name': genericName,
+      'category': category,
+      'batch_id': batchId,
       'batch_no': batchNo,
       'expiry_date': expiryDate,
       'hsn_code': hsnCode,
@@ -152,6 +157,7 @@ class InvoiceItem {
     return InvoiceItem(
       id: map['id'],
       invoiceId: map['invoice_id'],
+      batchId: map['batch_id'],
       medicineId: map['medicine_id'] ?? 0,
       medicineName: map['medicine_name'] ?? '',
       genericName: map['generic_name'] ?? '',

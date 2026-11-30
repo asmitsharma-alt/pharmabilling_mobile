@@ -4,6 +4,8 @@ plugins {
     id("dev.flutter.flutter-gradle-plugin")
 }
 
+val auditBuild = providers.environmentVariable("PHARMABILLING_AUDIT_BUILD").orNull == "1"
+
 android {
     namespace = "com.pharmabilling.pharmabilling_mobile"
     compileSdk = flutter.compileSdkVersion
@@ -23,13 +25,27 @@ android {
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+        manifestPlaceholders["appLabel"] = "PharmaBilling"
     }
 
     buildTypes {
+        debug {
+            if (auditBuild) {
+                applicationIdSuffix = ".audit"
+                versionNameSuffix = "-audit"
+                manifestPlaceholders["appLabel"] = "PharmaBilling Test"
+            }
+        }
         release {
+            proguardFiles("proguard-rules.pro")
             // TODO: Add your own signing config for the release build.
             // Signing with the debug keys for now, so `flutter run --release` works.
             signingConfig = signingConfigs.getByName("debug")
+            if (auditBuild) {
+                applicationIdSuffix = ".audit"
+                versionNameSuffix = "-audit"
+                manifestPlaceholders["appLabel"] = "PharmaBilling Test"
+            }
         }
     }
 }

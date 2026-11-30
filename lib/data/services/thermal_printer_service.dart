@@ -8,6 +8,7 @@ import 'package:permission_handler/permission_handler.dart';
 import 'package:print_bluetooth_thermal/print_bluetooth_thermal.dart';
 import '../models/invoice.dart';
 import '../models/settings.dart';
+import 'thermal_receipt_layout.dart';
 
 class PrinterResult {
   final bool success;
@@ -50,8 +51,10 @@ class ThermalPrinterService {
           Permission.location,
         ].request();
 
-        final connectGranted = statuses[Permission.bluetoothConnect]?.isGranted ?? true;
-        final scanGranted = statuses[Permission.bluetoothScan]?.isGranted ?? true;
+        final connectGranted =
+            statuses[Permission.bluetoothConnect]?.isGranted ?? true;
+        final scanGranted =
+            statuses[Permission.bluetoothScan]?.isGranted ?? true;
         if (connectGranted && scanGranted) {
           return true;
         }
@@ -77,7 +80,8 @@ class ThermalPrinterService {
       final sanitized = list.map((p) {
         String cleanName = p.name.trim();
         if (cleanName.isEmpty || cleanName.toLowerCase() == 'null') {
-          cleanName = "Thermal Printer (${p.macAdress.length >= 5 ? p.macAdress.substring(p.macAdress.length - 5) : p.macAdress})";
+          cleanName =
+              "Thermal Printer (${p.macAdress.length >= 5 ? p.macAdress.substring(p.macAdress.length - 5) : p.macAdress})";
         }
         return BluetoothInfo(name: cleanName, macAdress: p.macAdress.trim());
       }).toList();
@@ -126,13 +130,13 @@ class ThermalPrinterService {
         errorCorrectLevel: QrErrorCorrectLevel.L,
       );
       final qrImage = QrImage(qrCode);
-      const quietZone = 2;
+      const quietZone = 4;
       final totalModules = qrImage.moduleCount + (quietZone * 2);
 
       // Pick integer scale: fits within maxWidth and paper width (384 dots on 58mm)
-      int scale = (maxWidth / totalModules).floor();
-      if (scale < 3) scale = 3;
-      if (scale > 8) scale = 8;
+      final availableWidth = (maxWidth ~/ 8) * 8;
+      final scale = availableWidth ~/ totalModules;
+      if (scale < 1) return null;
 
       final innerSize = totalModules * scale;
       // Round up to nearest multiple of 8 for optimal ESC/POS raster alignment
@@ -176,13 +180,20 @@ class ThermalPrinterService {
 
     try {
       final byteData = await rootBundle.load('assets/logo.png');
-      final bytes = byteData.buffer.asUint8List();
+      final bytes = byteData.buffer.asUint8List(
+        byteData.offsetInBytes,
+        byteData.lengthInBytes,
+      );
       final src = img.decodeImage(bytes);
       if (src == null) return null;
 
-      // 58mm: 368 dots (fits 384 roll cleanly); 80mm: 512 dots (fits 576 roll)
-      final targetWidth = is58mm ? 368 : 512;
-      final resized = img.copyResize(src, width: targetWidth);
+      // Scale the whole logo proportionally with room on both sides.
+      final targetWidth = is58mm ? 336 : 512;
+      final resized = img.copyResize(
+        src,
+        width: targetWidth,
+        interpolation: img.Interpolation.average,
+      );
 
       // High-contrast binarization: crisp black ink on pure white roll
       for (final pixel in resized) {
@@ -213,11 +224,14 @@ class ThermalPrinterService {
   }
 
   /// Prints a professional test slip with store details and pre-filled amount UPI QR code
-  static Future<PrinterResult> testPrintReceipt(PharmacySettings settings) async {
+  static Future<PrinterResult> testPrintReceipt(
+    PharmacySettings settings,
+  ) async {
     if (settings.printerMac.trim().isEmpty) {
       return PrinterResult(
         success: false,
-        message: "No Bluetooth thermal printer selected or MAC address entered.",
+        message:
+            "No Bluetooth thermal printer selected or MAC address entered.",
       );
     }
 
@@ -225,7 +239,8 @@ class ThermalPrinterService {
     if (!btOn) {
       return PrinterResult(
         success: false,
-        message: "Bluetooth is OFF. Please turn on Bluetooth in Android Quick Settings.",
+        message:
+            "Bluetooth is OFF. Please turn on Bluetooth in Android Quick Settings.",
       );
     }
 
@@ -235,124 +250,45 @@ class ThermalPrinterService {
       if (!connected) {
         return PrinterResult(
           success: false,
-          message: "Failed to connect to '${settings.printerName.isNotEmpty ? settings.printerName : settings.printerMac}'. Ensure printer is ON and paired in phone Bluetooth settings.",
+          message:
+              "Failed to connect to '${settings.printerName.isNotEmpty ? settings.printerName : settings.printerMac}'. Ensure printer is ON and paired in phone Bluetooth settings.",
         );
       }
     }
 
     try {
       final is58mm = settings.defaultPrintFormat != '80mm';
-      final profile = await CapabilityProfile.load();
-      final paperSize = is58mm ? PaperSize.mm58 : PaperSize.mm80;
-      final generator = Generator(paperSize, profile);
-      List<int> bytes = [];
-
-      bytes += generator.reset();
-
-      // Store Logo (Official Bambhola Medical Logo)
-      final logo = await getProcessedLogo(is58mm: is58mm);
-      if (logo != null) {
-        bytes += generator.imageRaster(logo, align: PosAlign.center, imageFn: PosImageFn.bitImageRaster);
-        bytes += generator.feed(1);
-      } else {
-        bytes += generator.text(
-          settings.storeName.toUpperCase(),
-          styles: const PosStyles(align: PosAlign.center, bold: true, height: PosTextSize.size2),
-        );
-      }
-      if (settings.address.isNotEmpty) {
-        bytes += generator.text(settings.address, styles: const PosStyles(align: PosAlign.center, bold: false));
-      }
-      if (settings.cityStatePin.isNotEmpty) {
-        bytes += generator.text(settings.cityStatePin, styles: const PosStyles(align: PosAlign.center, bold: false));
-      }
-      if (settings.phone.isNotEmpty) {
-        bytes += generator.text("Ph: ${settings.phone}", styles: const PosStyles(align: PosAlign.center, bold: true));
-      }
-      if (settings.dlNo20b.isNotEmpty || settings.dlNo21b.isNotEmpty) {
-        bytes += generator.text(
-          "DL: ${settings.dlNo20b} / ${settings.dlNo21b}",
-          styles: const PosStyles(align: PosAlign.center, bold: true),
-        );
-      }
-      if (settings.gstin.isNotEmpty) {
-        bytes += generator.text("GSTIN: ${settings.gstin}", styles: const PosStyles(align: PosAlign.center, bold: true));
-      }
-
-      bytes += generator.hr(ch: '=');
-      bytes += generator.text(
-        "TEST RECEIPT / VERIFICATION",
-        styles: const PosStyles(align: PosAlign.center, bold: true),
+      final bytes = await generateReceiptBytes(
+        sampleInvoice(),
+        settings,
+        is58mm: is58mm,
+        testReceipt: true,
       );
-      bytes += generator.hr(ch: '=');
-
-      bytes += generator.row([
-        PosColumn(text: "Printer : ${settings.printerName.isNotEmpty ? settings.printerName : 'Thermal POS'}", width: is58mm ? 7 : 7, styles: const PosStyles(bold: true)),
-        PosColumn(text: "Roll: ${is58mm ? '2-Inch (58mm)' : '3-Inch (80mm)'}", width: is58mm ? 5 : 5, styles: const PosStyles(align: PosAlign.right)),
-      ]);
-      bytes += generator.text("MAC: ${settings.printerMac}", styles: const PosStyles(fontType: PosFontType.fontB));
-      bytes += generator.text("Time: ${DateTime.now().toLocal().toString().substring(0, 19)}", styles: const PosStyles(fontType: PosFontType.fontB));
-      bytes += generator.hr(ch: '-');
-
-      // Sample Item
-      bytes += generator.text("Sample Test Medicine 650mg", styles: const PosStyles(bold: true));
-      bytes += generator.row([
-        PosColumn(text: "B:TST01 Exp:12/28", width: 6, styles: const PosStyles(fontType: PosFontType.fontB)),
-        PosColumn(text: "1 x 100.00", width: 3, styles: const PosStyles(fontType: PosFontType.fontB, align: PosAlign.right)),
-        PosColumn(text: "100.00", width: 3, styles: const PosStyles(bold: true, align: PosAlign.right)),
-      ]);
-      bytes += generator.hr(ch: '=');
-
-      // Big Bold Net Total
-      bytes += generator.row([
-        PosColumn(
-          text: "NET TOTAL:",
-          width: 6,
-          styles: const PosStyles(bold: true, height: PosTextSize.size2),
-        ),
-        PosColumn(
-          text: "Rs 100.00",
-          width: 6,
-          styles: const PosStyles(bold: true, align: PosAlign.right, height: PosTextSize.size2),
-        ),
-      ]);
-      bytes += generator.hr(ch: '=');
-
-      // Dynamic Auto-Filled Amount UPI QR Code (Rasterized for 100% thermal printer compatibility)
-      if (settings.upiId.isNotEmpty) {
-        final upiPayload = "upi://pay?pa=${settings.upiId}&pn=${Uri.encodeComponent(settings.storeName.isNotEmpty ? settings.storeName : 'Pharmacy')}&am=100.00&cu=INR&tn=TestReceipt";
-        bytes += generator.feed(1);
-        bytes += generator.text("SCAN TO PAY: Rs 100.00", styles: const PosStyles(align: PosAlign.center, bold: true));
-        bytes += generator.text("(Amount is locked & auto-written)", styles: const PosStyles(align: PosAlign.center, fontType: PosFontType.fontB));
-        bytes += generator.feed(1);
-        final qrImg = generateRasterQr(upiPayload, maxWidth: is58mm ? 240 : 320);
-        if (qrImg != null) {
-          bytes += generator.imageRaster(qrImg, align: PosAlign.center, imageFn: PosImageFn.bitImageRaster);
-        } else {
-          bytes += generator.qrcode(upiPayload, size: is58mm ? QRSize.size6 : QRSize.size7, cor: QRCorrection.L, align: PosAlign.center);
-        }
-        bytes += generator.feed(1);
-        bytes += generator.text("GPay | PhonePe | Paytm | BHIM", styles: const PosStyles(align: PosAlign.center, fontType: PosFontType.fontB));
-      }
-
-      bytes += generator.feed(1);
-      bytes += generator.text("Thermal Printing Verified OK!", styles: const PosStyles(align: PosAlign.center, bold: true));
-      bytes += generator.feed(3);
-      bytes += generator.cut();
-
       final printed = await PrintBluetoothThermal.writeBytes(bytes);
       if (printed) {
-        return PrinterResult(success: true, message: "Professional test slip printed successfully!");
+        return PrinterResult(
+          success: true,
+          message: "Professional test slip printed successfully!",
+        );
       } else {
-        return PrinterResult(success: false, message: "Connected, but printer failed to print. Check paper roll.");
+        return PrinterResult(
+          success: false,
+          message: "Connected, but printer failed to print. Check paper roll.",
+        );
       }
     } catch (e) {
-      return PrinterResult(success: false, message: "Error printing test slip: $e");
+      return PrinterResult(
+        success: false,
+        message: "Error printing test slip: $e",
+      );
     }
   }
 
   /// Formats and sends invoice directly to thermal printer with professional layout & dynamic locked UPI QR code
-  static Future<PrinterResult> printInvoice(Invoice invoice, PharmacySettings settings) async {
+  static Future<PrinterResult> printInvoice(
+    Invoice invoice,
+    PharmacySettings settings,
+  ) async {
     if (settings.printerMac.trim().isEmpty) {
       return PrinterResult(
         success: false,
@@ -364,7 +300,8 @@ class ThermalPrinterService {
     if (!btOn) {
       return PrinterResult(
         success: false,
-        message: "Bluetooth is turned off on this phone. Please turn it on in Quick Settings.",
+        message:
+            "Bluetooth is turned off on this phone. Please turn it on in Quick Settings.",
       );
     }
 
@@ -375,14 +312,19 @@ class ThermalPrinterService {
       if (!connected) {
         return PrinterResult(
           success: false,
-          message: "Could not connect to '${settings.printerName.isNotEmpty ? settings.printerName : settings.printerMac}'. Ensure printer is ON and paired in phone Bluetooth settings.",
+          message:
+              "Could not connect to '${settings.printerName.isNotEmpty ? settings.printerName : settings.printerMac}'. Ensure printer is ON and paired in phone Bluetooth settings.",
         );
       }
     }
 
     try {
       final is58mm = settings.defaultPrintFormat != '80mm';
-      final bytes = await _generateReceiptBytes(invoice, settings, is58mm: is58mm);
+      final bytes = await generateReceiptBytes(
+        invoice,
+        settings,
+        is58mm: is58mm,
+      );
       final printed = await PrintBluetoothThermal.writeBytes(bytes);
 
       if (printed) {
@@ -393,7 +335,8 @@ class ThermalPrinterService {
       } else {
         return PrinterResult(
           success: false,
-          message: "Printer communication failed. Please check paper roll and power.",
+          message:
+              "Printer communication failed. Please check paper roll and power.",
         );
       }
     } catch (e) {
@@ -404,227 +347,151 @@ class ThermalPrinterService {
     }
   }
 
-  /// Generates ESC/POS binary data with 2-inch professional layout, bold typography, and auto-filled amount UPI QR
-  static Future<List<int>> _generateReceiptBytes(
+  /// A representative test invoice uses exactly the production receipt layout.
+  static Invoice sampleInvoice() => Invoice(
+    invoiceNo: 'TEST-001',
+    invoiceDate: DateTime.now().toIso8601String(),
+    customerName: 'Sample Patient',
+    paymentMode: 'UPI',
+    subtotal: 150,
+    taxableAmount: 150,
+    cgstAmount: 9,
+    sgstAmount: 9,
+    netTotal: 168,
+    items: [
+      InvoiceItem(
+        medicineId: 0,
+        medicineName: 'Paracetamol 650mg Tablets',
+        batchNo: 'DEMO01',
+        expiryDate: '2028-12',
+        quantity: 1,
+        mrp: 120,
+        rate: 100,
+        taxableValue: 100,
+        gstRate: 12,
+        cgstAmount: 6,
+        sgstAmount: 6,
+        total: 112,
+      ),
+      InvoiceItem(
+        medicineId: 0,
+        medicineName: 'Vitamin C 500mg',
+        batchNo: 'DEMO02',
+        expiryDate: '2028-10',
+        quantity: 1,
+        mrp: 60,
+        rate: 50,
+        taxableValue: 50,
+        gstRate: 12,
+        cgstAmount: 3,
+        sgstAmount: 3,
+        total: 56,
+      ),
+    ],
+  );
+
+  static Future<List<int>> generateReceiptBytes(
     Invoice invoice,
     PharmacySettings settings, {
     required bool is58mm,
+    bool testReceipt = false,
   }) async {
     final profile = await CapabilityProfile.load();
-    final paperSize = is58mm ? PaperSize.mm58 : PaperSize.mm80;
-    final generator = Generator(paperSize, profile);
-    List<int> bytes = [];
-
-    // Reset printer & Set character code
-    bytes += generator.reset();
-
-    // 1. Store Logo (Official Bambhola Medical Logo)
+    final generator = Generator(
+      is58mm ? PaperSize.mm58 : PaperSize.mm80,
+      profile,
+    );
+    final bytes = <int>[...generator.reset()];
     final logo = await getProcessedLogo(is58mm: is58mm);
     if (logo != null) {
-      bytes += generator.imageRaster(logo, align: PosAlign.center, imageFn: PosImageFn.bitImageRaster);
-      bytes += generator.feed(1);
-    } else {
-      bytes += generator.text(
-        settings.storeName.toUpperCase(),
-        styles: const PosStyles(align: PosAlign.center, bold: true, height: PosTextSize.size2),
-      );
-    }
-    if (settings.address.isNotEmpty) {
-      bytes += generator.text(settings.address, styles: const PosStyles(align: PosAlign.center, bold: false));
-    }
-    if (settings.cityStatePin.isNotEmpty) {
-      bytes += generator.text(settings.cityStatePin, styles: const PosStyles(align: PosAlign.center, bold: false));
-    }
-    if (settings.phone.isNotEmpty) {
-      bytes += generator.text("Ph: ${settings.phone}", styles: const PosStyles(align: PosAlign.center, bold: true));
-    }
-    if (settings.dlNo20b.isNotEmpty || settings.dlNo21b.isNotEmpty) {
-      bytes += generator.text(
-        "Retail DL: ${settings.dlNo20b} / ${settings.dlNo21b}",
-        styles: const PosStyles(align: PosAlign.center, bold: true),
-      );
-    }
-    if (settings.gstin.isNotEmpty) {
-      bytes += generator.text(
-        "GSTIN: ${settings.gstin}",
-        styles: const PosStyles(align: PosAlign.center, bold: true),
-      );
-    }
-
-    // 2. Receipt Banner
-    bytes += generator.hr(ch: '=');
-    bytes += generator.text(
-      "TAX INVOICE / CASH MEMO",
-      styles: const PosStyles(align: PosAlign.center, bold: true),
-    );
-    bytes += generator.hr(ch: '=');
-
-    // 3. Invoice & Patient Metadata
-    bytes += generator.row([
-      PosColumn(text: "Bill No: ${invoice.invoiceNo}", width: is58mm ? 7 : 7, styles: const PosStyles(bold: true)),
-      PosColumn(text: invoice.invoiceDate.split(' ')[0], width: is58mm ? 5 : 5, styles: const PosStyles(align: PosAlign.right, bold: true)),
-    ]);
-    bytes += generator.text(
-      "Patient: ${invoice.customerName.isNotEmpty ? invoice.customerName : 'Walk-in'} (${invoice.customerPhone.isNotEmpty ? invoice.customerPhone : '-'})",
-      styles: const PosStyles(fontType: PosFontType.fontB),
-    );
-    if (invoice.doctorName.isNotEmpty && invoice.doctorName.toLowerCase() != 'self') {
-      bytes += generator.text("Doctor : Dr. ${invoice.doctorName}", styles: const PosStyles(fontType: PosFontType.fontB));
-    }
-    bytes += generator.row([
-      PosColumn(text: "Payment: ${invoice.paymentMode}", width: 6, styles: const PosStyles(bold: true)),
-      PosColumn(
-        text: invoice.invoiceDate.contains(' ') ? invoice.invoiceDate.split(' ')[1] : '',
-        width: 6,
-        styles: const PosStyles(align: PosAlign.right, fontType: PosFontType.fontB),
-      ),
-    ]);
-
-    // 4. Line Items Table Header
-    bytes += generator.hr(ch: '-');
-    if (is58mm) {
-      // 58mm (2-Inch, 32 columns): Optimized 2-tier layout
-      bytes += generator.row([
-        PosColumn(text: "ITEM DESCRIPTION", width: 6, styles: const PosStyles(bold: true)),
-        PosColumn(text: "QTY", width: 2, styles: const PosStyles(bold: true, align: PosAlign.right)),
-        PosColumn(text: "RATE", width: 2, styles: const PosStyles(bold: true, align: PosAlign.right)),
-        PosColumn(text: "AMOUNT", width: 2, styles: const PosStyles(bold: true, align: PosAlign.right)),
-      ]);
-      bytes += generator.hr(ch: '-');
-
-      for (var it in invoice.items) {
-        // Line 1: Bold Medicine Name
-        bytes += generator.text(it.medicineName, styles: const PosStyles(bold: true));
-        // Line 2: Batch & Expiry + Qty + Rate + Amount in compact font
-        bytes += generator.row([
-          PosColumn(text: "B:${it.batchNo} E:${it.expiryDate}", width: 6, styles: const PosStyles(fontType: PosFontType.fontB)),
-          PosColumn(text: "${it.quantity}", width: 2, styles: const PosStyles(fontType: PosFontType.fontB, align: PosAlign.right)),
-          PosColumn(text: it.rate.toStringAsFixed(1), width: 2, styles: const PosStyles(fontType: PosFontType.fontB, align: PosAlign.right)),
-          PosColumn(text: it.total.toStringAsFixed(2), width: 2, styles: const PosStyles(bold: true, align: PosAlign.right)),
-        ]);
-      }
-    } else {
-      // 80mm (3-Inch, 48 columns): Full tabular layout
-      bytes += generator.row([
-        PosColumn(text: "Item Description", width: 5, styles: const PosStyles(bold: true)),
-        PosColumn(text: "Batch", width: 2, styles: const PosStyles(bold: true)),
-        PosColumn(text: "Exp", width: 1, styles: const PosStyles(bold: true)),
-        PosColumn(text: "Qty", width: 1, styles: const PosStyles(bold: true, align: PosAlign.right)),
-        PosColumn(text: "Rate", width: 1, styles: const PosStyles(bold: true, align: PosAlign.right)),
-        PosColumn(text: "Amt (Rs)", width: 2, styles: const PosStyles(bold: true, align: PosAlign.right)),
-      ]);
-      bytes += generator.hr(ch: '-');
-
-      for (var it in invoice.items) {
-        bytes += generator.row([
-          PosColumn(text: it.medicineName, width: 5, styles: const PosStyles(bold: true)),
-          PosColumn(text: it.batchNo, width: 2),
-          PosColumn(text: it.expiryDate, width: 1),
-          PosColumn(text: "${it.quantity}", width: 1, styles: const PosStyles(align: PosAlign.right)),
-          PosColumn(text: it.rate.toStringAsFixed(2), width: 1, styles: const PosStyles(align: PosAlign.right)),
-          PosColumn(text: it.total.toStringAsFixed(2), width: 2, styles: const PosStyles(align: PosAlign.right, bold: true)),
-        ]);
-      }
-    }
-
-    // 5. Taxes & Subtotal Summary
-    bytes += generator.hr(ch: '-');
-    bytes += generator.row([
-      PosColumn(text: "Taxable Value:", width: is58mm ? 7 : 8),
-      PosColumn(text: "Rs ${invoice.taxableAmount.toStringAsFixed(2)}", width: is58mm ? 5 : 4, styles: const PosStyles(align: PosAlign.right)),
-    ]);
-    bytes += generator.row([
-      PosColumn(text: "CGST Amount:", width: is58mm ? 7 : 8),
-      PosColumn(text: "Rs ${invoice.cgstAmount.toStringAsFixed(2)}", width: is58mm ? 5 : 4, styles: const PosStyles(align: PosAlign.right)),
-    ]);
-    bytes += generator.row([
-      PosColumn(text: "SGST Amount:", width: is58mm ? 7 : 8),
-      PosColumn(text: "Rs ${invoice.sgstAmount.toStringAsFixed(2)}", width: is58mm ? 5 : 4, styles: const PosStyles(align: PosAlign.right)),
-    ]);
-    if (invoice.discountAmount > 0) {
-      bytes += generator.row([
-        PosColumn(text: "Discount:", width: is58mm ? 7 : 8),
-        PosColumn(text: "-Rs ${invoice.discountAmount.toStringAsFixed(2)}", width: is58mm ? 5 : 4, styles: const PosStyles(align: PosAlign.right)),
-      ]);
-    }
-    if (invoice.roundOff != 0) {
-      bytes += generator.row([
-        PosColumn(text: "Round Off:", width: is58mm ? 7 : 8),
-        PosColumn(text: "Rs ${invoice.roundOff.toStringAsFixed(2)}", width: is58mm ? 5 : 4, styles: const PosStyles(align: PosAlign.right)),
-      ]);
-    }
-
-    // 6. NET PAYABLE (Big Bold Highlight)
-    bytes += generator.hr(ch: '=');
-    bytes += generator.row([
-      PosColumn(
-        text: "NET TOTAL:",
-        width: 6,
-        styles: const PosStyles(bold: true, height: PosTextSize.size2),
-      ),
-      PosColumn(
-        text: "Rs ${invoice.netTotal.toStringAsFixed(2)}",
-        width: 6,
-        styles: const PosStyles(bold: true, align: PosAlign.right, height: PosTextSize.size2),
-      ),
-    ]);
-    bytes += generator.hr(ch: '=');
-
-    // 7. Dynamic Locked UPI QR Code (Auto-fills exact amount, cannot be altered)
-    if (settings.upiId.isNotEmpty && invoice.netTotal > 0) {
-      final payeeName = Uri.encodeComponent(settings.storeName.isNotEmpty ? settings.storeName : "Pharmacy");
-      final invoiceNote = Uri.encodeComponent("Bill-${invoice.invoiceNo}");
-      final exactAmount = invoice.netTotal.toStringAsFixed(2);
-      final upiUri = "upi://pay?pa=${settings.upiId}&pn=$payeeName&am=$exactAmount&cu=INR&tn=$invoiceNote";
-
-      bytes += generator.feed(1);
-      bytes += generator.text(
-        "SCAN TO PAY: Rs $exactAmount",
-        styles: const PosStyles(align: PosAlign.center, bold: true, height: PosTextSize.size1),
-      );
-      bytes += generator.text(
-        "(Exact amount pre-filled automatically)",
-        styles: const PosStyles(align: PosAlign.center, fontType: PosFontType.fontB),
-      );
-      bytes += generator.feed(1);
-
-      final qrImg = generateRasterQr(upiUri, maxWidth: is58mm ? 240 : 320);
-      if (qrImg != null) {
-        bytes += generator.imageRaster(qrImg, align: PosAlign.center, imageFn: PosImageFn.bitImageRaster);
-      } else {
-        bytes += generator.qrcode(
-          upiUri,
-          size: is58mm ? QRSize.size6 : QRSize.size7,
-          cor: QRCorrection.L,
+      bytes.addAll(
+        generator.imageRaster(
+          logo,
           align: PosAlign.center,
-        );
-      }
-
-      bytes += generator.feed(1);
-      bytes += generator.text(
-        "Google Pay | PhonePe | Paytm | BHIM",
-        styles: const PosStyles(align: PosAlign.center, fontType: PosFontType.fontB, bold: true),
+          imageFn: PosImageFn.bitImageRaster,
+        ),
       );
+      bytes.addAll(generator.feed(1));
     }
-
-    // 8. Terms and Footer
-    if (settings.terms.isNotEmpty) {
-      bytes += generator.feed(1);
-      bytes += generator.text(
-        settings.terms,
-        styles: const PosStyles(align: PosAlign.center, fontType: PosFontType.fontB),
-      );
-    }
-    bytes += generator.feed(1);
-    bytes += generator.text(
-      "Thank you! Wish you speedy recovery!",
-      styles: const PosStyles(align: PosAlign.center, bold: true),
+    final layout = ThermalReceiptLayout.build(
+      invoice,
+      settings,
+      is58mm: is58mm,
+      testReceipt: testReceipt,
+      showStoreName: logo == null,
     );
+    void emit(ReceiptLine line) {
+      bytes.addAll(
+        generator.text(
+          line.text,
+          styles: PosStyles(
+            fontType: PosFontType.fontA,
+            bold: line.bold,
+            align: line.centered ? PosAlign.center : PosAlign.left,
+            height: line.tall ? PosTextSize.size2 : PosTextSize.size1,
+          ),
+        ),
+      );
+    }
 
-    // 9. Feed and Cut
-    bytes += generator.feed(3);
-    bytes += generator.cut();
-
+    for (final line in layout.body) {
+      emit(line);
+    }
+    if (settings.upiId.trim().isNotEmpty && invoice.netTotal > 0) {
+      final payload = Uri(
+        scheme: 'upi',
+        host: 'pay',
+        queryParameters: {
+          'pa': settings.upiId.trim(),
+          'pn': settings.storeName,
+          'am': invoice.netTotal.toStringAsFixed(2),
+          'cu': 'INR',
+          'tn': testReceipt ? 'TestReceipt' : 'Bill-${invoice.invoiceNo}',
+        },
+      ).toString();
+      emit(const ReceiptLine(''));
+      emit(
+        ReceiptLine(
+          testReceipt ? 'SAMPLE QR - DO NOT PAY' : 'UPI PAYMENT',
+          bold: true,
+          centered: true,
+        ),
+      );
+      emit(
+        ReceiptLine(
+          'Rs ${invoice.netTotal.toStringAsFixed(2)}',
+          centered: true,
+          bold: true,
+        ),
+      );
+      final qr = generateRasterQr(payload, maxWidth: is58mm ? 336 : 480);
+      if (qr != null) {
+        bytes.addAll(
+          generator.imageRaster(
+            qr,
+            align: PosAlign.center,
+            imageFn: PosImageFn.bitImageRaster,
+          ),
+        );
+      } else {
+        bytes.addAll(generator.qrcode(payload, align: PosAlign.center));
+      }
+      emit(
+        const ReceiptLine('Amount pre-filled. Verify in app.', centered: true),
+      );
+      for (final text in ThermalReceiptLayout.wrap(
+        settings.upiId.trim(),
+        is58mm ? 32 : 48,
+      )) {
+        emit(ReceiptLine(text, centered: true));
+      }
+      emit(const ReceiptLine(''));
+    }
+    for (final line in layout.footer) {
+      emit(line);
+    }
+    bytes.addAll(generator.feed(3));
+    bytes.addAll(generator.cut());
     return bytes;
   }
 }
